@@ -1,0 +1,407 @@
+diff --git a/applets/systemtray/qml/AbstractItem.qml b/applets/systemtray/qml/AbstractItem.qml
+index 007e62c..9a52c4d 100644
+--- a/applets/systemtray/qml/AbstractItem.qml
++++ b/applets/systemtray/qml/AbstractItem.qml
+@@ -38,10 +38,36 @@ PlasmaCore.ToolTipArea {
+ 
+     property bool effectivePressed: false
+ 
++    // Keep the grid informed about the entry the pointer is over, so that a
++    // mouse hover can be told apart from a keyboard selection.
++    onContainsMouseChanged: {
++        if (abstractItem.inHiddenLayout) {
++            root.hiddenLayout.hoveredIndex = containsMouse ? abstractItem.index : -1;
++        }
++    }
++
+     // Keep these in sync with HiddenItems.qml
+     readonly property int margins: Kirigami.Units.smallSpacing
+     readonly property int maxTextLines: 2
+ 
++    // Padding between the icon and its hover frame.
++    readonly property int hoverPadding: abstractItem.inHiddenLayout ? 5 : 2
++
++    // The hover frame is drawn by each item around its own icon, so hovering
++    // one entry of the popup grid highlights that icon only and never the
++    // whole cell or the whole panel.
++    readonly property bool hoverVisible: {
++        if (abstractItem.containsMouse) {
++            return true;
++        }
++        // Keyboard navigation: keep the frame on the selected entry while the
++        // pointer is outside of the grid, so keyboard users can see where they
++        // are without the mouse hover frame fighting with it.
++        return abstractItem.inHiddenLayout
++            && root.hiddenLayout.currentIndex === abstractItem.index
++            && !root.hiddenLayout.mouseInside;
++    }
++
+     // input agnostic way to trigger the main action
+     signal activated(var pos)
+ 
+@@ -167,6 +193,27 @@ PlasmaCore.ToolTipArea {
+             property alias inVisibleLayout: abstractItem.inVisibleLayout
+             readonly property int size: abstractItem.inVisibleLayout ? root.itemSize : Kirigami.Units.iconSizes.medium
+ 
++            // Per icon hover frame.
++            //
++            // It is a child of the icon container, so it hugs the icon itself
++            // instead of filling the whole grid cell. Being declared before the
++            // icon of the concrete item, the icon is painted on top of the
++            // frame and stays perfectly clean.
++            Rectangle {
++                id: hoverFrame
++
++                anchors.centerIn: parent
++                width: parent.width + 2 * abstractItem.hoverPadding
++                height: parent.height + 2 * abstractItem.hoverPadding
++
++                radius: 8
++                color: "#40333a44"
++                border.width: 1
++                border.color: "#553d434f"
++
++                visible: abstractItem.hoverVisible
++            }
++
+             Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
+             implicitWidth: root.vertical && abstractItem.inVisibleLayout ? abstractItem.width : size
+             implicitHeight: !root.vertical && abstractItem.inVisibleLayout ? abstractItem.height : size
+@@ -177,7 +224,9 @@ PlasmaCore.ToolTipArea {
+             Layout.fillWidth: true
+             maximumLineCount: abstractItem.maxTextLines
+ 
+-            visible: abstractItem.inHiddenLayout
++            // The expanded view is an icon-only grid. Names and status are
++            // available in the native tooltip and accessibility properties.
++            visible: false
+ 
+             verticalAlignment: Text.AlignVCenter
+             elide: Text.ElideRight
+diff --git a/applets/systemtray/qml/BackgroundAppItem.qml b/applets/systemtray/qml/BackgroundAppItem.qml
+index 6d66647..2430b27 100644
+--- a/applets/systemtray/qml/BackgroundAppItem.qml
++++ b/applets/systemtray/qml/BackgroundAppItem.qml
+@@ -19,10 +19,16 @@ AbstractItem {
+ 
+     itemId: model?.itemId ?? ""
+     text: model?.name ?? ""
+-    mainText: inVisibleLayout ? text : ""
+-    subText: model?.message ?? ""
++    mainText: {
++        if (!inHiddenLayout) {
++            return inVisibleLayout ? text : "";
++        }
++        const status = model?.message ?? "";
++        return status.length > 0 ? `${text}: ${status}` : text;
++    }
++    subText: inHiddenLayout ? "" : (model?.message ?? "")
+     textFormat: Text.AutoText
+-    active: inVisibleLayout || text != mainText || subText.length > 0
++    active: inHiddenLayout || inVisibleLayout || text != mainText || subText.length > 0
+ 
+     Kirigami.Icon {
+         id: iconItem
+diff --git a/applets/systemtray/qml/ExpandedRepresentation.qml b/applets/systemtray/qml/ExpandedRepresentation.qml
+index 7e29cb1..5a045c7 100644
+--- a/applets/systemtray/qml/ExpandedRepresentation.qml
++++ b/applets/systemtray/qml/ExpandedRepresentation.qml
+@@ -14,16 +14,91 @@ import org.kde.plasma.components as PlasmaComponents
+ import org.kde.plasma.core as PlasmaCore
+ import org.kde.plasma.extras as PlasmaExtras
+ import org.kde.plasma.plasmoid
++import org.kde.plasma.private.battery as Battery
++import org.kde.plasma.private.batterymonitor as BatteryMonitor
+ 
+ Item {
+     id: popup
+ 
+-    Layout.minimumWidth: Kirigami.Units.gridUnit * 24
+-    Layout.minimumHeight: Kirigami.Units.gridUnit * 24
++    readonly property int compactWidth: Kirigami.Units.gridUnit * 15
++    readonly property int compactHeight: Math.min(Kirigami.Units.gridUnit * 32,
++        trayHeading.height + plasmoidHeading.bottomPadding
++        + hiddenItemsView.Layout.topMargin + hiddenItemsView.gridContentHeight
++        + compactFooter.height)
++    readonly property int expandedAppletSize: Kirigami.Units.gridUnit * 24
++
++    // Keep the popup fixed: equal minimum and maximum hints prevent the
++    // window's edge/corner resize handles from changing its dimensions.
++    // The compact grid height is derived from the number of icon rows.
++    Layout.minimumWidth: systemTrayState.activeApplet ? expandedAppletSize : compactWidth
++    Layout.preferredWidth: systemTrayState.activeApplet ? expandedAppletSize : compactWidth
++    Layout.maximumWidth: systemTrayState.activeApplet ? expandedAppletSize : compactWidth
++    Layout.minimumHeight: systemTrayState.activeApplet ? expandedAppletSize : compactHeight
++    Layout.preferredHeight: systemTrayState.activeApplet ? expandedAppletSize : compactHeight
++    Layout.maximumHeight: systemTrayState.activeApplet ? expandedAppletSize : compactHeight
+ 
+     property alias hiddenLayout: hiddenItemsView.layout
+     property alias plasmoidContainer: container
+ 
++    function batteryStatus(): string {
++        if (!batteryControl.hasCumulative) {
++            return i18n("AC Power");
++        }
++        switch (batteryControl.state) {
++        case Battery.BatteryControlModel.FullyCharged:
++            return i18n("Fully Charged");
++        case Battery.BatteryControlModel.Charging:
++            return i18n("Charging %1%", batteryControl.percent);
++        case Battery.BatteryControlModel.Discharging:
++            return i18n("%1% remaining", batteryControl.percent);
++        default:
++            return i18n("Not charging %1%", batteryControl.percent);
++        }
++    }
++
++    function profileStatus(): string {
++        if (!powerProfiles.isPowerProfileDaemonInstalled) {
++            return "";
++        }
++        switch (powerProfiles.activeProfile) {
++        case "performance":
++            return i18n("Performance mode");
++        case "balanced":
++            return i18n("Balanced mode");
++        case "power-saver":
++            return i18n("Power Saver mode");
++        default:
++            return "";
++        }
++    }
++
++    function batteryIcon(): string {
++        if (batteryControl.state === Battery.BatteryControlModel.FullyCharged) {
++            return "battery-full-charged";
++        }
++        if (batteryControl.pluggedIn) {
++            return "battery-charging";
++        }
++        if (batteryControl.percent <= 10) {
++            return "battery-empty";
++        }
++        if (batteryControl.percent <= 35) {
++            return "battery-low";
++        }
++        if (batteryControl.percent <= 75) {
++            return "battery-medium";
++        }
++        return "battery-good";
++    }
++
++    Battery.BatteryControlModel {
++        id: batteryControl
++    }
++
++    BatteryMonitor.PowerProfilesControl {
++        id: powerProfiles
++    }
++
+     // Header
+     PlasmaExtras.PlasmoidHeading {
+         id: plasmoidHeading
+@@ -50,6 +125,8 @@ Item {
+         RowLayout {
+             id: trayHeading
+             Layout.fillWidth: true
++            Layout.preferredHeight: Kirigami.Units.gridUnit * 2
++            Layout.maximumHeight: Kirigami.Units.gridUnit * 2
+ 
+             PlasmaComponents.ToolButton {
+                 id: backButton
+@@ -72,8 +149,8 @@ Item {
+                 Layout.fillWidth: true
+                 leftPadding: backButton.visible ? 0 : Kirigami.Units.largeSpacing
+ 
+-                level: 1
+-                text: systemTrayState.activeApplet ? systemTrayState.activeApplet.plasmoid.title : i18n("Status and Notifications")
++                level: 3
++                text: systemTrayState.activeApplet ? systemTrayState.activeApplet.plasmoid.title : i18n("Status & Notifications")
+                 maximumLineCount: 1
+                 textFormat: Text.PlainText
+                 elide: Text.ElideRight
+@@ -134,7 +211,7 @@ Item {
+ 
+             PlasmaComponents.ToolButton {
+                 id: actionsButton
+-                visible: visibleActions > 0
++                visible: systemTrayState.activeApplet && visibleActions > 0
+                 enabled: showAsMenu || (singleAction && singleAction.enabled)
+                 checked: showAsMenu ? configMenu.status !== PlasmaExtras.Menu.Closed : singleAction && singleAction.checked
+ 
+@@ -275,6 +352,7 @@ Item {
+             Layout.fillWidth: true
+             Layout.fillHeight: true
+             Layout.topMargin: Kirigami.Units.smallSpacing
++            Layout.bottomMargin: compactFooter.height
+             visible: !systemTrayState.activeApplet
+ 
+             KeyNavigation.up: pinButton
+@@ -308,7 +386,43 @@ Item {
+         }
+     }
+ 
+-    // Footer
++    // Compact live power footer for the icon grid.
++    PlasmaExtras.PlasmoidHeading {
++        id: compactFooter
++        position: PlasmaComponents.ToolBar.Footer
++        anchors {
++            bottom: parent.bottom
++            left: parent.left
++            right: parent.right
++        }
++        visible: !systemTrayState.activeApplet
++        height: Kirigami.Units.gridUnit * 2
++        z: -9999
++
++        RowLayout {
++            anchors.centerIn: parent
++            spacing: Kirigami.Units.smallSpacing + 2
++
++            Kirigami.Icon {
++                Layout.preferredWidth: Kirigami.Units.iconSizes.small
++                Layout.preferredHeight: Kirigami.Units.iconSizes.small
++                source: popup.batteryIcon()
++                isMask: true
++                color: Kirigami.Theme.textColor
++            }
++
++            PlasmaComponents.Label {
++                readonly property string profile: popup.profileStatus()
++                text: popup.batteryStatus() + (profile.length > 0 ? " • " + profile : "")
++                font: Kirigami.Theme.smallFont
++                maximumLineCount: 1
++                textFormat: Text.PlainText
++                elide: Text.ElideRight
++            }
++        }
++    }
++
++    // Native footer for an expanded applet's own controls.
+     PlasmaExtras.PlasmoidHeading {
+         id: plasmoidFooter
+         position: PlasmaComponents.ToolBar.Footer
+@@ -317,7 +431,7 @@ Item {
+             left: parent.left
+             right: parent.right
+         }
+-        visible: container.appletHasFooter
++        visible: systemTrayState.activeApplet && container.appletHasFooter
+         height: container.footerHeight
+         // So that it doesn't appear over the content view, which results in
+         // the footer controls being inaccessible
+diff --git a/applets/systemtray/qml/HiddenItemsView.qml b/applets/systemtray/qml/HiddenItemsView.qml
+index a7e6f96..6d1f69d 100644
+--- a/applets/systemtray/qml/HiddenItemsView.qml
++++ b/applets/systemtray/qml/HiddenItemsView.qml
+@@ -11,12 +11,12 @@ import QtQuick
+ 
+ import org.kde.kirigami as Kirigami
+ import org.kde.plasma.components as PlasmaComponents3
+-import org.kde.plasma.extras as PlasmaExtras
+ 
+ PlasmaComponents3.ScrollView {
+     id: hiddenTasksView
+ 
+     property alias layout: hiddenTasks
++    readonly property alias gridContentHeight: hiddenTasks.gridContentHeight
+ 
+     hoverEnabled: true
+     background: null
+@@ -24,29 +24,30 @@ PlasmaComponents3.ScrollView {
+     GridView {
+         id: hiddenTasks
+ 
+-        readonly property int columns: 2
+-        readonly property int minimumColumns: 4
++        readonly property int columns: 4
++        readonly property int delegateHeight: Math.round(Kirigami.Units.gridUnit * 2.75)
++        readonly property int gridContentHeight: Math.max(1, Math.ceil(count / columns)) * delegateHeight
+ 
+-        // Keep these in sync with ItemLoader.qml
+-        readonly property int delegateMaxTextLines: 2
+-        readonly property int delegateMargins: Kirigami.Units.smallSpacing
++        // Index of the entry the pointer is currently over, -1 when the
++        // pointer is not inside the grid. It is kept up to date by the
++        // entries themselves and tells a mouse hover apart from a keyboard
++        // selection.
++        property int hoveredIndex: -1
+ 
+-        readonly property int delegateHeight: (metrics.height * delegateMaxTextLines) + (delegateMargins * 2)
++        // True while the pointer is inside the grid.
++        readonly property bool mouseInside: hoveredIndex >= 0
+ 
+         // Accessible.List as role is not optimal here as it's not clear it's a grid, and there is no grid role
+         Accessible.description: i18nc("@info:whatsthis accessible description for popup grid", "Grid with %1 items in %2 columns", hiddenTasks.count, columns)
+ 
+-        TextMetrics {
+-            id: metrics
+-            text: i18nc("Some letters with tall characters, ascenders, descenders, etc", "AILlmyjgGJP")
+-        }
+-
+         cellWidth: Math.floor(hiddenTasksView.availableWidth / columns)
+         cellHeight: delegateHeight
+ 
+         currentIndex: -1
+-        highlight: PlasmaExtras.Highlight {}
+-        highlightMoveDuration: 0
++
++        // No view level highlight: every entry draws its own frame around its
++        // own icon, so hovering one icon never highlights the whole cell.
++        highlight: null
+ 
+         pixelAligned: true
+ 
+diff --git a/applets/systemtray/qml/PlasmoidItem.qml b/applets/systemtray/qml/PlasmoidItem.qml
+index bbefd00..4315998 100644
+--- a/applets/systemtray/qml/PlasmoidItem.qml
++++ b/applets/systemtray/qml/PlasmoidItem.qml
+@@ -21,11 +21,18 @@ AbstractItem {
+     text: applet?.Plasmoid.title ?? ""
+ 
+     itemId: applet?.Plasmoid.pluginName ?? ""
+-    mainText: applet && (inVisibleLayout || (applet.toolTipMainText && applet.toolTipMainText != text)) ? applet.toolTipMainText : ""
+-    subText: applet?.toolTipSubText ?? ""
+-    mainItem: applet?.toolTipItem ?? null
++    mainText: {
++        const title = applet?.toolTipMainText || text;
++        const status = applet?.toolTipSubText ?? "";
++        if (inHiddenLayout) {
++            return status.length > 0 ? `${title}: ${status}` : title;
++        }
++        return applet && (inVisibleLayout || (applet.toolTipMainText && applet.toolTipMainText != text)) ? applet.toolTipMainText : "";
++    }
++    subText: inHiddenLayout ? "" : (applet?.toolTipSubText ?? "")
++    mainItem: inHiddenLayout ? null : (applet?.toolTipItem ?? null)
+     textFormat: applet?.toolTipTextFormat ?? 0 /* Text.AutoText, the default value */
+-    active: inVisibleLayout || (systemTrayState.activeApplet !== applet && (text != mainText || subText.length > 0))
++    active: inHiddenLayout || inVisibleLayout || (systemTrayState.activeApplet !== applet && (text != mainText || subText.length > 0))
+ 
+     // FIXME: Use an input type agnostic way to activate whatever the primary
+     // action of a plasmoid is supposed to be, even if it's just expanding the
+diff --git a/applets/systemtray/qml/StatusNotifierItem.qml b/applets/systemtray/qml/StatusNotifierItem.qml
+index d5c6c1c..5eab1a2 100644
+--- a/applets/systemtray/qml/StatusNotifierItem.qml
++++ b/applets/systemtray/qml/StatusNotifierItem.qml
+@@ -17,10 +17,17 @@ AbstractItem {
+ 
+     itemId: model?.Id ?? ""
+     text: model?.Title || model?.ToolTipTitle || ""
+-    mainText: inVisibleLayout || (model?.ToolTipTitle !== "" && model?.ToolTipTitle !== text) ? model?.ToolTipTitle ?? "" : ""
+-    subText: model?.ToolTipSubTitle ?? ""
++    mainText: {
++        const title = model?.ToolTipTitle || text;
++        const status = model?.ToolTipSubTitle ?? "";
++        if (inHiddenLayout) {
++            return status.length > 0 ? `${title}: ${status}` : title;
++        }
++        return inVisibleLayout || (model?.ToolTipTitle !== "" && model?.ToolTipTitle !== text) ? model?.ToolTipTitle ?? "" : "";
++    }
++    subText: inHiddenLayout ? "" : (model?.ToolTipSubTitle ?? "")
+     textFormat: Text.AutoText
+-    active: inVisibleLayout || text != mainText || subText.length > 0
++    active: inHiddenLayout || inVisibleLayout || text != mainText || subText.length > 0
+ 
+     Kirigami.Icon {
+         id: iconItem

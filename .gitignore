@@ -1,0 +1,10 @@
+# Build products
+build/
+cmake-build-*/
+*.so
+*.o
+
+# Editors and OS
+.DS_Store
+*.swp
+*~
